@@ -2,7 +2,8 @@
 #
 # CloudEncode - encode an HLS (M3U8) video with FFmpeg on a GitHub Actions runner.
 #
-# Reads:   input/video.m3u8    first usable line = http(s) URL of the playlist
+# Reads:   input/video.m3u8    first usable line = http(s) URL of the playlist;
+#                              lines below it in the form "Name: value" = HTTP headers
 #          config/encode.txt   FFmpeg OUTPUT options, one option per line
 # Writes:  output/encoded.mkv  (or encoded.mp4 when "-f mp4" is set in encode.txt)
 #          reports/encoding-report.txt
@@ -69,6 +70,7 @@ SAFE_URL='(not read yet)'
 IS_M3U8=0
 HEADER_NAMES=''
 HTTP_HEADERS_ARG=''
+FILE_HEADERS_RAW=''   # "Name: value" lines found below the URL in input/video.m3u8
 
 declare -a ARGS=()         # parsed encode.txt tokens
 declare -a FINAL_ARGS=()   # ARGS after stream-selection rewriting (+ container)
@@ -394,7 +396,13 @@ load_url() {
     line=${line#"${line%%[![:space:]]*}"}                            # trim leading
     line=${line%"${line##*[![:space:]]}"}                            # trim trailing
     if [[ -z $line || $line == \#* ]]; then continue; fi
-    if [[ -z $first ]]; then first=$line; else extra=$((extra + 1)); fi
+    if [[ -z $first ]]; then
+      first=$line
+    elif [[ ${line,,} != http://* && ${line,,} != https://* && $line =~ ^[A-Za-z0-9\!#\$%\&*+.^_\|~-]+: ]]; then
+      FILE_HEADERS_RAW+="$line"$'\n'      # header line below the URL
+    else
+      extra=$((extra + 1))
+    fi
   done < "$URL_FILE"
 
   if [[ -z $first ]]; then
@@ -455,10 +463,12 @@ load_url() {
   fi
 }
 
-# Optional custom HTTP headers from the CLOUDENCODE_HTTP_HEADERS secret.
-load_headers() {
-  local line name value n=0
-  if [[ -z ${HTTP_HEADERS_RAW//[[:space:]]/} ]]; then return 0; fi
+# Optional custom HTTP headers: lines below the URL in input/video.m3u8, plus the
+# CLOUDENCODE_HTTP_HEADERS secret (both are used; the secret is added last).
+parse_headers() {   # raw_text source_label
+  local raw=$1 label=$2 line name value
+  local n=0 names=''
+  if [[ -z ${raw//[[:space:]]/} ]]; then return 0; fi
   local re_hdr='^[A-Za-z0-9!#$%&*+.^_|~-]+:'
   while IFS= read -r line || [[ -n $line ]]; do
     line=${line%$'\r'}
@@ -466,15 +476,15 @@ load_headers() {
     line=${line%"${line##*[![:space:]]}"}
     if [[ -z $line || $line == \#* ]]; then continue; fi
     if [[ ! $line =~ $re_hdr || $line == *[[:cntrl:]]* ]]; then
-      # Never echo the offending line: it may contain the secret itself.
-      fail "$E_CONFIG" "Invalid line in the CLOUDENCODE_HTTP_HEADERS secret (header line $((n + 1)))." \
+      # Never echo the offending line: it may contain a secret itself.
+      fail "$E_CONFIG" "Invalid header line in $label (header line $((n + 1)))." \
         "Use one header per line in the form 'Name: value', e.g. 'Referer: https://example.com/'."
     fi
     name=${line%%:*}
     value=${line#*:}
     value=${value#"${value%%[![:space:]]*}"}
     if [[ -z $value ]]; then
-      fail "$E_CONFIG" "Header '$name' in the CLOUDENCODE_HTTP_HEADERS secret has an empty value."
+      fail "$E_CONFIG" "Header '$name' in $label has an empty value."
     fi
     add_secret "$value"
     local w
@@ -483,9 +493,15 @@ load_headers() {
     done
     HTTP_HEADERS_ARG+="$name: $value"$'\r\n'
     HEADER_NAMES+="${HEADER_NAMES:+, }$name"
+    names+="${names:+, }$name"
     n=$((n + 1))
-  done <<< "$HTTP_HEADERS_RAW"
-  if (( n > 0 )); then info "Using $n custom HTTP header(s) from secret: $HEADER_NAMES (values hidden)"; fi
+  done <<< "$raw"
+  if (( n > 0 )); then info "Using $n custom HTTP header(s) from $label: $names (values hidden)"; fi
+}
+
+load_headers() {
+  parse_headers "$FILE_HEADERS_RAW" "input/video.m3u8"
+  parse_headers "$HTTP_HEADERS_RAW" "the CLOUDENCODE_HTTP_HEADERS secret"
 }
 
 # ---------------------------------------------------------------------------
