@@ -9,4 +9,4 @@
 # WARNING: if your URL contains a token or signature, keep this repository PRIVATE.
 # Anything committed here is visible to everyone who can see the repository.
 
-https://ha.vixolity.com/vs/tt0460681/s3/e14
+curl -I "https://ha.vixolity.com/mm/tt0460681/s3/e14/main1080/index-a1.gif"
