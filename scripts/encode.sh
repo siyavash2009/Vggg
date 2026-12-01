@@ -15,6 +15,7 @@
 #                                 Store it as a GitHub Secret, never in the repository.
 #   CLOUDENCODE_MIN_FREE_MB       minimum free disk space before encoding (default 2048)
 #   CLOUDENCODE_VERIFY_DECODE     1 (default) = fully decode the result to verify it, 0 = skip
+#   CLOUDENCODE_SOURCE_LABEL      name shown in messages instead of the input file path
 #   CLOUDENCODE_OUTPUT_NAME       output file name without extension (default "encoded")
 #   CLOUDENCODE_URL_FILE, CLOUDENCODE_CONFIG_FILE, CLOUDENCODE_OUTPUT_DIR,
 #   CLOUDENCODE_REPORT_DIR        override the default file locations (mainly for testing)
@@ -71,6 +72,7 @@ FINAL_OUT=''
 VIDEO_URL=''
 SAFE_URL='(not read yet)'
 IS_M3U8=0
+NOEXT_URL=0
 HEADER_NAMES=''
 HTTP_HEADERS_ARG=''
 AUDIO_LANG=''         # "Audio-Language: tr" directive from the input file
@@ -386,7 +388,7 @@ encoder_exists() {
 # Step 2: URL (input/video.m3u8)
 # ---------------------------------------------------------------------------
 load_url() {
-  local rel=${URL_FILE#"$ROOT_DIR"/} line first='' extra=0 lineno=0
+  local rel=${CLOUDENCODE_SOURCE_LABEL:-${URL_FILE#"$ROOT_DIR"/}} line first='' extra=0 lineno=0
   if [[ ! -e $URL_FILE ]]; then
     fail "$E_CONFIG" "URL file not found: $rel" "Create $rel and paste the M3U8 URL on its first line."
   fi
@@ -462,11 +464,19 @@ load_url() {
   fi
 
   VIDEO_URL=${first%%#*}
-  if [[ ${path,,} == *.m3u8 ]]; then IS_M3U8=1; fi
+  local last=${path%/}; last=${last##*/}
+  if [[ ${path,,} == *.m3u8 ]]; then
+    IS_M3U8=1
+  elif [[ $last != *.* ]]; then
+    IS_M3U8=1     # no file extension (e.g. https://host/vs/id/s3/e01): API-style HLS playlist
+    NOEXT_URL=1
+  fi
 
   info "Source URL: $SAFE_URL"
   if [[ -n $AUDIO_LANG ]]; then info "Requested audio language: $AUDIO_LANG"; fi
-  if (( ! IS_M3U8 )); then
+  if (( NOEXT_URL )); then
+    info "The URL has no file extension - treating it as an HLS playlist."
+  elif (( ! IS_M3U8 )); then
     warn "The URL path does not end in .m3u8 - continuing anyway (FFmpeg detects the format itself)."
   fi
   if (( extra > 0 )); then
@@ -511,7 +521,7 @@ parse_headers() {   # raw_text source_label
 }
 
 load_headers() {
-  parse_headers "$FILE_HEADERS_RAW" "${URL_FILE#"$ROOT_DIR"/}"
+  parse_headers "$FILE_HEADERS_RAW" "${CLOUDENCODE_SOURCE_LABEL:-${URL_FILE#"$ROOT_DIR"/}}"
   parse_headers "$HTTP_HEADERS_RAW" "the CLOUDENCODE_HTTP_HEADERS secret"
 }
 
