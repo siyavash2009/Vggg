@@ -6,6 +6,7 @@
 #     https://ha.vixolity.com/vs/tt0460681/s3/e04     <- one or more URLs
 #     https://ha.vixolity.com/vs/tt0460681/s3/e05
 #     User-Agent: Mozilla/5.0                         <- HTTP header(s), apply to every URL
+#                                                        (Referer is automatically the link itself)
 #     Audio-Language: tr                              <- audio track language, applies to every URL
 #
 # Output name:
@@ -102,7 +103,17 @@ for f in "${files[@]}"; do
       label="$base (URL $i)"
     fi
     jf=$JOB_DIR/job-$n_jobs.m3u8
-    { printf '%s\n' "$u"; if (( ${#extra[@]} > 0 )); then printf '%s\n' "${extra[@]}"; fi; } > "$jf"
+    # Referer defaults to the link itself; write your own "Referer: ..." to override it,
+    # or "Referer: none" to send no Referer at all.
+    has_ref=0; lines=()
+    for e in "${extra[@]:-}"; do
+      [[ -n $e ]] || continue
+      if [[ ${e,,} =~ ^referer[[:space:]]*:[[:space:]]*none[[:space:]]*$ ]]; then has_ref=1; continue; fi
+      if [[ ${e,,} =~ ^referer[[:space:]]*: ]]; then has_ref=1; fi
+      lines+=("$e")
+    done
+    if (( ! has_ref )); then lines+=("Referer: $u"); fi
+    { printf '%s\n' "$u"; if (( ${#lines[@]} > 0 )); then printf '%s\n' "${lines[@]}"; fi; } > "$jf"
     job_name+=("$name"); job_label+=("$label"); job_file+=("$jf")
     job_sid+=("$sid")
   done
