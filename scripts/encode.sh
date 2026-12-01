@@ -2,10 +2,11 @@
 #
 # CloudEncode - encode an HLS (M3U8) video with FFmpeg on a GitHub Actions runner.
 #
-# Reads:   input/video.m3u8    first usable line = http(s) URL of the playlist;
+# Reads:   one input file (CLOUDENCODE_URL_FILE), first usable line = http(s) URL;
 #                              lines below it in the form "Name: value" = HTTP headers
 #          config/encode.txt   FFmpeg OUTPUT options, one option per line
-# Writes:  output/encoded.mkv  (or encoded.mp4 when "-f mp4" is set in encode.txt)
+# Writes:  output/<name>.mkv   (or .mp4 when "-f mp4" is set in encode.txt);
+#          <name> = CLOUDENCODE_OUTPUT_NAME (default "encoded"). Batch use: encode-all.sh
 #          reports/encoding-report.txt
 #          reports/encode.log
 #
@@ -14,6 +15,7 @@
 #                                 Store it as a GitHub Secret, never in the repository.
 #   CLOUDENCODE_MIN_FREE_MB       minimum free disk space before encoding (default 2048)
 #   CLOUDENCODE_VERIFY_DECODE     1 (default) = fully decode the result to verify it, 0 = skip
+#   CLOUDENCODE_OUTPUT_NAME       output file name without extension (default "encoded")
 #   CLOUDENCODE_URL_FILE, CLOUDENCODE_CONFIG_FILE, CLOUDENCODE_OUTPUT_DIR,
 #   CLOUDENCODE_REPORT_DIR        override the default file locations (mainly for testing)
 #
@@ -43,6 +45,7 @@ URL_FILE=${CLOUDENCODE_URL_FILE:-$ROOT_DIR/input/video.m3u8}
 CONFIG_FILE=${CLOUDENCODE_CONFIG_FILE:-$ROOT_DIR/config/encode.txt}
 OUTPUT_DIR=${CLOUDENCODE_OUTPUT_DIR:-$ROOT_DIR/output}
 REPORT_DIR=${CLOUDENCODE_REPORT_DIR:-$ROOT_DIR/reports}
+OUTPUT_NAME=${CLOUDENCODE_OUTPUT_NAME:-encoded}
 MIN_FREE_MB=${CLOUDENCODE_MIN_FREE_MB:-2048}
 VERIFY_DECODE=${CLOUDENCODE_VERIFY_DECODE:-1}
 HTTP_HEADERS_RAW=${CLOUDENCODE_HTTP_HEADERS:-}
@@ -70,6 +73,8 @@ SAFE_URL='(not read yet)'
 IS_M3U8=0
 HEADER_NAMES=''
 HTTP_HEADERS_ARG=''
+AUDIO_LANG=''         # "Audio-Language: tr" directive from the input file
+AUDIO_INDEX=''        # stream index chosen for AUDIO_LANG
 FILE_HEADERS_RAW=''   # "Name: value" lines found below the URL in input/video.m3u8
 
 declare -a ARGS=()         # parsed encode.txt tokens
@@ -398,6 +403,11 @@ load_url() {
     if [[ -z $line || $line == \#* ]]; then continue; fi
     if [[ -z $first ]]; then
       first=$line
+    elif [[ ${line,,} =~ ^audio-language[[:space:]]*:[[:space:]]*([a-z]{2,12}([-_][a-z0-9]+)?)[[:space:]]*$ ]]; then
+      AUDIO_LANG=${BASH_REMATCH[1]}           # CloudEncode directive, not an HTTP header
+    elif [[ ${line,,} =~ ^audio-language[[:space:]]*: ]]; then
+      fail "$E_CONFIG" "Invalid 'Audio-Language' line in $rel." \
+        "Use a language code, e.g.  Audio-Language: tr"
     elif [[ ${line,,} != http://* && ${line,,} != https://* && $line =~ ^[A-Za-z0-9\!#\$%\&*+.^_\|~-]+: ]]; then
       FILE_HEADERS_RAW+="$line"$'\n'      # header line below the URL
     else
@@ -455,6 +465,7 @@ load_url() {
   if [[ ${path,,} == *.m3u8 ]]; then IS_M3U8=1; fi
 
   info "Source URL: $SAFE_URL"
+  if [[ -n $AUDIO_LANG ]]; then info "Requested audio language: $AUDIO_LANG"; fi
   if (( ! IS_M3U8 )); then
     warn "The URL path does not end in .m3u8 - continuing anyway (FFmpeg detects the format itself)."
   fi
@@ -500,7 +511,7 @@ parse_headers() {   # raw_text source_label
 }
 
 load_headers() {
-  parse_headers "$FILE_HEADERS_RAW" "input/video.m3u8"
+  parse_headers "$FILE_HEADERS_RAW" "${URL_FILE#"$ROOT_DIR"/}"
   parse_headers "$HTTP_HEADERS_RAW" "the CLOUDENCODE_HTTP_HEADERS secret"
 }
 
@@ -581,7 +592,7 @@ validate_args() {
     if [[ $tok =~ ^-[A-Za-z] ]]; then
       name=${tok#-}
       if [[ $name == i || $name == i:* ]]; then
-        fail "$E_CONFIG" "$rel must not contain '-i': the input is taken from input/video.m3u8." \
+        fail "$E_CONFIG" "$rel must not contain '-i': the input is taken from the files in input/." \
           "Remove the '-i ...' line (and any input or output file names)."
       fi
       if [[ $BOOL_FLAGS != *" $name "* ]]; then expecting=1; fi
@@ -608,8 +619,9 @@ detect_options() {
   case ${fmt,,} in
     '' | matroska | mkv) CONTAINER=mkv; MUXER=matroska ;;
     mp4)                 CONTAINER=mp4; MUXER=mp4 ;;
+    adts | aac)          CONTAINER=aac; MUXER=adts ;;   # audio-only AAC stream (.aac)
     *) fail "$E_CONFIG" "Unsupported output container '-f $fmt'." \
-         "CloudEncode writes MKV (default) or MP4. Use '-f matroska' or '-f mp4', or remove the '-f' line." ;;
+         "CloudEncode writes MKV (default), MP4 or raw AAC (-f adts). Use '-f matroska', '-f mp4' or '-f adts', or remove the '-f' line." ;;
   esac
 }
 
@@ -661,7 +673,7 @@ classify_failure() {   # file stage(probe|encode)
     CLS_HINT='FFmpeg rejected the options - see the FFmpeg error lines above. Check option names, values, -map specifiers and filter syntax.'
   elif has_pat 'Name or service not known|Temporary failure in name resolution|Failed to resolve hostname|Could not resolve|nodename nor servname'; then
     CLS_CODE=$E_SOURCE; CLS_MSG='Network failure: the host name could not be resolved'
-    CLS_HINT='Check the host name in input/video.m3u8 for typos.'
+    CLS_HINT='Check the host name in the URL inside the input file for typos.'
   elif has_pat 'Server returned (401|403)|HTTP error (401|403)|403 Forbidden|401 Unauthorized'; then
     CLS_CODE=$E_SOURCE; CLS_MSG='Access denied by the server (HTTP 401/403)'
     CLS_HINT='The URL may have expired, be IP/geo-restricted, or need headers (Referer, User-Agent, Cookie). Add headers through the CLOUDENCODE_HTTP_HEADERS repository secret. CloudEncode does not bypass access restrictions.'
@@ -835,6 +847,65 @@ probe_source() {
   BEST_PROGRAM=${SRC[BEST_PROGRAM]:-}
 }
 
+# Language aliases (ISO 639-1 / 639-2 / English name) so "tr" also finds "tur" or "Turkish".
+declare -A LANG_GROUP=()
+init_lang_groups() {
+  local g t first
+  for g in "tr tur turkish" "en eng english" "fa fas per persian farsi" "ar ara arabic" \
+           "de deu ger german" "fr fra fre french" "ru rus russian" "es spa spanish" \
+           "it ita italian" "ja jpn japanese" "ko kor korean" "zh zho chi chinese" \
+           "hi hin hindi" "pt por portuguese" "ku kur kurdish" "az aze azerbaijani"; do
+    first=${g%% *}
+    for t in $g; do LANG_GROUP[$t]=$first; done
+  done
+}
+lang_key() {   # normalise a language tag: lower case, strip region ("tr-TR" -> "tr"), alias group
+  local l=${1,,}
+  l=${l%%[-_]*}
+  printf '%s' "${LANG_GROUP[$l]:-$l}"
+}
+
+# Pick the audio stream whose language tag matches Audio-Language (reads the ffprobe output
+# of probe_source; no extra download). Sets AUDIO_INDEX.
+pick_audio_language() {
+  [[ -n $AUDIO_LANG ]] || return 0
+  local flat=$WORK_DIR/source.flat want idx type lang title key
+  local -A a_type=() a_lang=() a_title=()
+  local -a order=()
+  init_lang_groups
+  want=$(lang_key "$AUDIO_LANG")
+  while IFS= read -r key; do
+    idx=${key#streams.stream.}; idx=${idx%%.*}
+    case $key in
+      *.codec_type=*)    type=${key#*=}; type=${type//\"/}; a_type[$idx]=$type ;;
+      *.tags.language=*) lang=${key#*=};  lang=${lang//\"/}; a_lang[$idx]=$lang ;;
+      *.tags.title=*)    title=${key#*=}; title=${title//\"/}; a_title[$idx]=$title ;;
+    esac
+    if [[ ! " ${order[*]:-} " == *" $idx "* ]]; then order+=("$idx"); fi
+  done < <(grep -E '^streams\.stream\.[0-9]+\.(codec_type|tags\.language|tags\.title)=' "$flat" || true)
+
+  local avail='' found='' n_audio=0 n_tagged=0
+  for idx in "${order[@]:-}"; do
+    [[ ${a_type[$idx]:-} == audio ]] || continue
+    n_audio=$((n_audio + 1))
+    if [[ -n ${a_lang[$idx]:-} ]]; then n_tagged=$((n_tagged + 1)); fi
+    avail+="${avail:+, }#$idx=${a_lang[$idx]:-no tag}${a_title[$idx]:+ (${a_title[$idx]})}"
+    if [[ -z $found && -n ${a_lang[$idx]:-} && $(lang_key "${a_lang[$idx]}") == "$want" ]]; then
+      found=$idx
+    fi
+  done
+  if [[ -z $found ]] && (( n_tagged == 0 )); then
+    fail "$E_CONFIG" "'Audio-Language: $AUDIO_LANG' is set, but this URL is a single file/stream, not a master playlist with language tracks (audio streams found: $n_audio, none with a language tag)." \
+      "Put the MASTER playlist link on the first line (the one that lists all audio languages) - CloudEncode finds the right audio inside it. If you really want this exact file, delete the Audio-Language line."
+  fi
+  if [[ -z $found ]]; then
+    fail "$E_SOURCE" "No audio stream with language '$AUDIO_LANG' was found in the source." \
+      "Audio streams in the source: ${avail:-none}. Use the master playlist URL (not a single variant) and a language code that appears in that list."
+  fi
+  AUDIO_INDEX=$found
+  info "Audio selection: language '$AUDIO_LANG' -> stream #$AUDIO_INDEX (${a_lang[$found]}${a_title[$found]:+, ${a_title[$found]}}); available: $avail"
+}
+
 # For master playlists, make relative stream specifiers in -map ("0:v:0", "0:a:0?", "0")
 # refer to the highest-resolution variant. Absolute indexes (0:3) and program
 # specifiers (0:p:1:v:0) are left untouched, so users can always override.
@@ -853,11 +924,15 @@ scope_map_spec() {
 }
 
 select_streams() {
-  local n=${#ARGS[@]} i=0 tok new rewritten=0 maps=0
+  local n=${#ARGS[@]} i=0 tok new rewritten=0 maps=0 has_vmap=0
   FINAL_ARGS=()
   while (( i < n )); do
     tok=${ARGS[i]}
     if [[ $tok == -map && $((i + 1)) -lt $n ]]; then
+      if [[ -n $AUDIO_INDEX && ${ARGS[i+1]%\?} =~ ^0:(p:[0-9]+:)?a(:.*)?$ ]]; then
+        i=$((i + 2)); continue        # replaced by the Audio-Language selection below
+      fi
+      if [[ ${ARGS[i+1]} =~ ^0:(p:[0-9]+:)?[vV] ]]; then has_vmap=1; fi
       maps=$((maps + 1))
       if [[ -n $BEST_PROGRAM ]]; then
         new=$(scope_map_spec "${ARGS[i+1]}")
@@ -875,6 +950,17 @@ select_streams() {
     FINAL_ARGS+=("$tok")
     i=$((i + 1))
   done
+
+  if [[ -n $AUDIO_INDEX ]]; then
+    if (( ! NO_VIDEO && ! has_vmap )); then
+      # An explicit audio -map switches FFmpeg's automatic selection off: map the video too.
+      if [[ -n $BEST_PROGRAM ]]; then FINAL_ARGS+=(-map "0:p:$BEST_PROGRAM:v:0"); else FINAL_ARGS+=(-map "0:v:0"); fi
+      maps=$((maps + 1))
+    fi
+    FINAL_ARGS+=(-map "0:$AUDIO_INDEX")
+    maps=$((maps + 1))
+    rewritten=$((rewritten + 1))
+  fi
 
   if [[ -z $BEST_PROGRAM ]]; then
     if (( ${SRC[VIDEO_PROGRAMS]:-0} <= 1 )); then
@@ -910,9 +996,9 @@ check_disk() {
 run_ffmpeg() {
   local start end
   local -a st=()
-  FINAL_OUT=$OUTPUT_DIR/encoded.$CONTAINER
-  TMP_OUT=$OUTPUT_DIR/.encoded.$CONTAINER.partial
-  rm -f -- "$OUTPUT_DIR"/encoded.mkv "$OUTPUT_DIR"/encoded.mp4 "$TMP_OUT"
+  FINAL_OUT=$OUTPUT_DIR/$OUTPUT_NAME.$CONTAINER
+  TMP_OUT=$OUTPUT_DIR/.$OUTPUT_NAME.$CONTAINER.partial
+  rm -f -- "$OUTPUT_DIR/$OUTPUT_NAME.mkv" "$OUTPUT_DIR/$OUTPUT_NAME.mp4" "$OUTPUT_DIR/$OUTPUT_NAME.aac" "$TMP_OUT"
 
   if (( ! EXPLICIT_FORMAT )); then FINAL_ARGS+=(-f "$MUXER"); fi
   FFMPEG_CMD=(ffmpeg -hide_banner -nostdin -y -loglevel info -stats -stats_period 30
@@ -973,6 +1059,14 @@ verify_output() {
   if (( ok )) && ffprobe -v error -show_format -show_streams -of flat "$TMP_OUT" > "$flat" 2> "$err"; then
     awk "$ANALYZE_AWK" "$flat" > "$WORK_DIR/output.kv"
     load_kv "$WORK_DIR/output.kv" OUT
+    if [[ $CONTAINER == aac ]]; then
+      # Raw ADTS has no duration header (ffprobe only guesses from the file size), so
+      # measure it exactly from the packet timestamps instead.
+      local pkt_dur
+      pkt_dur=$(ffprobe -v error -select_streams a:0 -show_entries packet=pts_time,duration_time -of csv=p=0 "$TMP_OUT" 2> /dev/null \
+        | awk -F, '$1 != "N/A" && $1 != "" { p = $1 } $2 != "N/A" && $2 != "" { d = $2 } END { if (p != "") printf "%.3f", p + d }') || true
+      if [[ $pkt_dur =~ ^[0-9]+(\.[0-9]+)?$ ]]; then OUT[DURATION]=$pkt_dur; fi
+    fi
     note_ok "ffprobe can read the output (format: ${OUT[FORMAT_NAME]:-?})"
     if (( NO_VIDEO )); then
       note_ok "video not required ('-vn' is set)"
@@ -1064,6 +1158,7 @@ main() {
   check_encoders
   build_input_opts
   probe_source
+  pick_audio_language
   select_streams
   check_disk
   run_ffmpeg
