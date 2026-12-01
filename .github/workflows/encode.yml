@@ -1,0 +1,119 @@
+name: CloudEncode
+
+# Manual trigger only: Actions tab -> "CloudEncode" -> "Run workflow".
+on:
+  workflow_dispatch:
+    inputs:
+      retention_days:
+        description: "Days to keep the output and log artifacts (1-90)"
+        required: false
+        default: "7"
+        type: string
+
+# The job only needs to read the repository. Nothing is ever committed or pushed.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  encode:
+    name: Encode video
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355   # GitHub-hosted jobs are limited to 6 hours
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs
+        env:
+          RETENTION_DAYS: ${{ inputs.retention_days }}
+        run: |
+          if ! [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] || (( 10#$RETENTION_DAYS < 1 || 10#$RETENTION_DAYS > 90 )); then
+            echo "::error title=CloudEncode::retention_days must be a whole number between 1 and 90."
+            exit 1
+          fi
+          echo "Artifacts will be kept for $RETENTION_DAYS day(s)."
+
+      - name: Detect libfdk_aac in config
+        id: detect
+        run: |
+          if grep -v '^[[:space:]]*#' config/encode.txt | grep -q 'libfdk_aac'; then
+            echo "fdk=true" >> "$GITHUB_OUTPUT"
+            echo "config/encode.txt uses libfdk_aac: FFmpeg will be built with it."
+          else
+            echo "fdk=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore cached FFmpeg (libfdk_aac build)
+        if: steps.detect.outputs.fdk == 'true'
+        uses: actions/cache@v4
+        with:
+          path: /opt/ffmpeg-fdk
+          key: ffmpeg-fdk-7.1.1-ubuntu24-${{ hashFiles('scripts/build-ffmpeg-fdk.sh') }}
+
+      - name: Install FFmpeg (with libx265)
+        run: |
+          if [[ "${{ steps.detect.outputs.fdk }}" == "true" ]]; then
+            bash scripts/build-ffmpeg-fdk.sh
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          export PATH="/opt/ffmpeg-fdk/bin:$PATH"
+          ffmpeg -version | sed -n '1p'
+          ffprobe -version | sed -n '1p'
+
+      - name: Verify FFmpeg encoders
+        run: |
+          export PATH="/opt/ffmpeg-fdk/bin:$PATH"
+          ffmpeg -hide_banner -encoders > "$RUNNER_TEMP/encoders.txt"
+          encs="aac"
+          if grep -v '^[[:space:]]*#' config/encode.txt | grep -q 'libx265'; then encs="$encs libx265"; fi
+          if [[ "${{ steps.detect.outputs.fdk }}" == "true" ]]; then encs="$encs libfdk_aac"; fi
+          for enc in $encs; do
+            if awk -v e="$enc" '$2 == e { found = 1 } END { exit !found }' "$RUNNER_TEMP/encoders.txt"; then
+              echo "OK: encoder $enc is available"
+            else
+              echo "::error title=CloudEncode::This FFmpeg build has no '$enc' encoder."
+              exit 1
+            fi
+          done
+
+      - name: Encode video
+        env:
+          # Optional secret: custom HTTP headers (one "Name: value" per line),
+          # e.g. Referer or User-Agent. Never put credentials in repository files.
+          CLOUDENCODE_HTTP_HEADERS: ${{ secrets.CLOUDENCODE_HTTP_HEADERS }}
+        run: |
+          export PATH="/opt/ffmpeg-fdk/bin:$PATH"
+          bash scripts/encode-all.sh
+
+      - name: Upload encoded videos
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudEncode-Output
+          path: |
+            output/*.mkv
+            output/*.mp4
+            output/*.aac
+          if-no-files-found: warn
+          retention-days: ${{ inputs.retention_days }}
+          compression-level: 0   # video is already compressed
+          overwrite: true
+
+      - name: Upload logs and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudEncode-Logs
+          path: reports/
+          if-no-files-found: warn
+          retention-days: ${{ inputs.retention_days }}
+          overwrite: true
